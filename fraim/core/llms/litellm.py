@@ -16,6 +16,7 @@ from fraim.core.history import EventRecord, History
 from fraim.core.llms.base import BaseLLM
 from fraim.core.llms.cache import LLMCache
 from fraim.core.llms.exceptions import AIUsageCapError
+from fraim.core.llms.fallback import AllProvidersFailedError, ProviderAttempt, ProviderHealth, is_provider_failure
 from fraim.core.messages import AssistantMessage, Function, Message, ToolCall
 from fraim.core.messages.message import ThinkingBlock
 from fraim.core.tools import BaseTool, execute_tool_calls
@@ -30,6 +31,7 @@ def _configure_litellm() -> None:
     # OpenAI allows a null "tools" parameter, while Anthropic requires
     # an empty list instead.
     litellm.modify_params = True
+    logger = logging.getLogger(__name__)
 
     # Silence LiteLLM loggers
     litellm_loggers = [
@@ -75,9 +77,19 @@ class LiteLLM(BaseLLM):
         max_retries: int = 2,
         base_delay: float = 1.0,
         max_delay: float = 120.0,
+        fallback_models: Sequence[str] | None = None,
+        fallback_model_params: Mapping[str, dict[str, Any]] | None = None,
+        provider_health: ProviderHealth | None = None,
     ):
         self.model = model
         self.additional_model_params = additional_model_params or {}
+        # Provider fallback: if `model` can't serve a request, try these in order. Duplicates and the primary
+        # model are dropped so the chain never retries the same model twice.
+        self.fallback_models: list[str] = list(dict.fromkeys(m for m in (fallback_models or []) if m and m != model))
+        # Per-model parameter overrides (e.g. a different temperature requirement for a fallback model)
+        self.fallback_model_params = dict(fallback_model_params or {})
+        # Shared with copies made by with_tools() so a dead provider stays skipped across the whole run
+        self.provider_health = provider_health or ProviderHealth()
 
         self.max_tool_iterations = max_tool_iterations
         if self.max_tool_iterations < 0:
@@ -111,8 +123,100 @@ class LiteLLM(BaseLLM):
             max_retries=self.max_retries,
             base_delay=self.base_delay,
             max_delay=self.max_delay,
+            fallback_models=self.fallback_models,
+            fallback_model_params=self.fallback_model_params,
+            provider_health=self.provider_health,
         )
 
+    @property
+    def models(self) -> list[str]:
+        """The full chain of models, primary first."""
+        return [self.model, *self.fallback_models]
+
+    def _candidate_models(self) -> list[str]:
+        """Models to try for the next request, in order.
+
+        Models that are known to be unavailable are skipped so a dead provider isn't retried (with full backoff)
+        for every request. If nothing looks available, retry the ones that merely cooled down after a transient
+        failure, but never one that failed permanently (quota, credentials, unknown model).
+        """
+        if not self.fallback_models:
+            return [self.model]
+
+        health = self.provider_health
+        available = [m for m in self.models if health.is_available(m)]
+        if available:
+            return available
+        return [m for m in self.models if not health.is_permanently_unavailable(m)]
+
+    def _quota_error(self, exc: BaseException, model: str) -> AIUsageCapError:
+        provider = getattr(exc, "llm_provider", "") or (model.split("/")[0] if "/" in model else "")
+        model_name = model or getattr(exc, "model", "")
+        err_msg = getattr(exc, "message", "") or str(exc)
+        return AIUsageCapError(message=err_msg, provider=provider, model=model_name, details=str(exc))
+
+    async def _complete_with_fallback(
+        self, history: History, messages: list[Message], use_tools: bool
+    ) -> ModelResponse:
+        """Make one completion request, falling back through the configured models if a provider fails.
+
+        With no fallback models configured this behaves exactly like a single retried call: a hard quota cap is
+        raised as AIUsageCapError and any other error propagates unchanged.
+        """
+        candidates = self._candidate_models()
+        attempts: list[ProviderAttempt] = []
+
+        for index, model in enumerate(candidates):
+            completion_params = self._prepare_completion_params(messages=messages, use_tools=use_tools, model=model)
+
+            logging.getLogger().debug(f"LLM request: {completion_params}")
+
+            completion = self.cache(
+                with_retry(
+                    acompletion_text,
+                    max_retries=self.max_retries,
+                    base_delay=self.base_delay,
+                    max_delay=self.max_delay,
+                    retry_predicate=should_retry_acompletion,
+                )
+            )
+
+            try:
+                response = await completion(**completion_params)
+            except Exception as exc:
+                if not self.fallback_models:
+                    # No fallback configured: original behavior.
+                    if is_quota_cap_error(exc):
+                        raise self._quota_error(exc, model) from exc
+                    raise
+                if not _should_fall_back(exc):
+                    # The problem is our request or our code, not the provider; another model won't help.
+                    raise
+
+                self.provider_health.record_failure(model, exc)
+                attempts.append(ProviderAttempt(model=model, error=exc))
+
+                remaining = candidates[index + 1 :]
+                if remaining:
+                    reason = ProviderAttempt(model=model, error=exc).summary()
+                    logger.warning(f"LLM provider failed, falling back to {remaining[0]}. {reason}")
+                    history.append_record(EventRecord(description=f"{model} unavailable, trying {remaining[0]}"))
+                continue
+
+            self.provider_health.record_success(model)
+            if attempts:
+                logger.info(f"Request served by fallback model {model} after {len(attempts)} failed attempt(s)")
+            return cast("ModelResponse", response)
+
+        # Every candidate failed (or none were available). Include models skipped earlier because they were
+        # already known to be down, so the error explains the whole chain.
+        tried = {a.model for a in attempts}
+        for model in self.models:
+            last_error = self.provider_health.last_error(model)
+            if model not in tried and last_error is not None:
+                attempts.append(ProviderAttempt(model=model, error=last_error))
+        raise AllProvidersFailedError(attempts) from (attempts[-1].error if attempts else None)
+        
     async def _run_once(
         self, history: History, messages: list[Message], use_tools: bool
     ) -> tuple[ModelResponse, list[Message], bool]:
