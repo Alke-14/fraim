@@ -1,150 +1,103 @@
-# Quota Circuit Breaker & Resilient Error Handling — Demo Guide
+# Joint Resilience Contribution — Demo Guide & Presentation Quick-Card
 
-This guide walks through how to demonstrate the **Quota Circuit Breaker** and **Rich Diagnostic Display** enhancements for your presentation.
+This guide walks through how to demonstrate both **Resilience Contributions** developed for Fraim:
+1. **Proposal 1: Quota Circuit Breaker & Clean Diagnostic Display** *(Kevin Hernandez)*
+2. **Proposal 2: Multi-Provider Fallback Chaining** *(Kevin Adkins)*
 
 ---
 
 ## 1. Quick Pre-Demo Dry-Run Checklist
 
-Run this quick sequence before your presentation to ensure your local environment is 100% ready:
+Run this quick checklist before your presentation to ensure your local environment is 100% verified:
 
 - [ ] **Step 1: Check Python environment & dependencies**
   ```bash
   uv sync --python 3.12 --all-groups
   ```
-- [ ] **Step 2: Run all circuit breaker unit tests**
+- [ ] **Step 2: Run all unit & integration tests**
   ```bash
-  uv run pytest fraim/core/utils/retry/tests/test_http.py fraim/core/llms/tests/test_litellm.py fraim/cli/commands/tests/test_run.py
+  uv run pytest
   ```
-  *(Expected: 137 passed in ~7s)*
+  *(Expected: 469 passed in ~7s)*
 - [ ] **Step 3: Test legacy baseline simulation**
   ```bash
   uv run python demos/circuit_breaker/demo_circuit_breaker.py --legacy
   ```
-  *(Expected: Retry warnings, terminal pause, and raw stack trace)*
-- [ ] **Step 4: Test new resilient circuit breaker**
+  *(Expected: Stalls with retry loop, then dumps unhandled stack trace)*
+- [ ] **Step 4: Test Proposal 1 (Quota Circuit Breaker)**
   ```bash
   uv run python demos/circuit_breaker/demo_circuit_breaker.py
   ```
-  *(Expected: Immediate cutoff on Call 1, clean Rich panel, exit code 1)*
-- [ ] **Step 5: Verify linters and typecheckers pass**
+  *(Expected: Cutoff on attempt 1, clean Rich panel, exit code 1)*
+- [ ] **Step 5: Test Proposal 2 (Multi-Provider Fallback)**
+  ```bash
+  uv run python demos/circuit_breaker/demo_circuit_breaker.py --fallback
+  ```
+  *(Expected: Primary fails -> secondary model serves request -> scan completes!)*
+- [ ] **Step 6: Test Chain Exhaustion (All Providers Failed)**
+  ```bash
+  uv run python demos/circuit_breaker/demo_circuit_breaker.py --all-failed
+  ```
+  *(Expected: Clean diagnostic banner listing every attempted model)*
+- [ ] **Step 7: Verify formatting and static types**
   ```bash
   make format-check && make lint-fix-check && make typecheck
   ```
-  *(Expected: All checks passed, 0 mypy issues)*
+  *(Expected: 0 errors across 134 source files)*
 
 ---
 
-## 2. Presentation Flow & Script
+## 2. Presentation Flow & Script (What to tell the Professor)
 
-> *"In our Milestone 1 trials with Fraim and Google Gemini on Google AI Studio, exceeding quota limits or hitting billing exhaustion caused Fraim's underlying LiteLLM engine to enter an unhandled 5-retry loop with exponential backoff.*
+> *"In our Milestone 1 baseline evaluation with Fraim, we observed two critical failure modes when auditing application diffs and IaC manifests with commercial LLMs:*
 > 
-> *This froze the terminal for minutes on errors that could never succeed on retry, before crashing with a messy, uninformative 40-line Python stack trace.*
+> *1. **Quota Freezes**: When an API ceiling was reached (such as Google Cloud's $4 quota cap or OpenAI's `insufficient_quota`), Fraim entered a 5-retry loop with exponential delays up to 120 seconds. This froze the developer's terminal or CI/CD runner before crashing with a 40-line raw Python stack trace.*
 > 
-> *To solve this for Milestone 2 (Criteria 3.2: Enhancing existing features), we implemented a **Quota Circuit Breaker** and a **Clean Rich Diagnostic Banner** that stops retries on attempt #1, displays actionable troubleshooting steps, and exits with a clean non-zero exit code (`1`) so automated CI/CD runners do not lock up."*
+> *2. **Single-Provider Vulnerability**: If the primary AI provider suffered an outage or credit limit, the entire scan failed, leading to silent false negatives or blocked releases.*
+> 
+> *For our Milestone 3 contribution, we implemented a dual resilience framework:*
+> * **Kevin Hernandez** designed the **Quota Circuit Breaker** and **Rich Diagnostic Display**, stopping retries on attempt #1 and providing actionable troubleshooting.*
+> * **Kevin Adkins** designed the **Multi-Provider Fallback Architecture**, allowing seamless failover across providers (e.g., Claude -> Gemini Flash) with persistent health tracking.*
+> 
+> *Together, these eliminate both terminal freezes and scan downtime."*
 
 ---
 
 ## 3. Live Demo Steps
 
-### Demo Part 1: Demonstrate the Old Baseline Behavior (The Problem)
-
-Run the legacy baseline simulation:
+### Part 1: The Problem (Legacy Baseline)
 ```bash
 uv run python demos/circuit_breaker/demo_circuit_breaker.py --legacy
 ```
+- **Observed**: Retries on exponential backoff, terminal stalls, and dumps an unhandled `RateLimitError` stack trace.
+- **Talking Point**: Point out that retrying a hard quota cap is futile because waiting 2, 4, or 8 seconds cannot replenish spent account billing credits.
 
-#### What happens on screen:
-1. The script simulates the old Tenacity retry policy:
-   ```text
-   [WARNING] Attempt 1 failed: HTTP 429 RateLimitError (quota exceeded). Retrying in 2s...
-   [WARNING] Attempt 2 failed: HTTP 429 RateLimitError (quota exceeded). Retrying in 4s...
-   [WARNING] Attempt 3 failed: HTTP 429 RateLimitError (quota exceeded). Retrying in 8s...
-   ```
-2. The terminal freezes while waiting on exponential delays.
-3. It crashes with an unhandled Python traceback:
-   ```text
-   Traceback (most recent call last):
-     File "demos/circuit_breaker/demo_circuit_breaker.py", line 55, in simulate_legacy_behavior
-       raise le.RateLimitError(...)
-   litellm.exceptions.RateLimitError: litellm.RateLimitError: Resource has been exhausted (e.g. check quota)...
-   ```
-4. **Key talking point**: In continuous integration (CI/CD) pipelines, this locks runner queues and leaves developers wondering whether their code failed, the network glitched, or their billing account ran out of credits.
-
----
-
-### Demo Part 2: Demonstrate the New Enhancement (The Solution)
-
-Run the enhanced circuit breaker:
+### Part 2: Proposal 1 — Quota Circuit Breaker (Kevin Hernandez)
 ```bash
 uv run python demos/circuit_breaker/demo_circuit_breaker.py
 ```
+- **Observed**: Immediate cutoff on **attempt 1** (0 retries). A clean, styled Rich panel renders provider name, model, root cause, and concrete steps to resolve. Exits with clean code 1 (fails closed without freezing).
 
-#### What happens on screen:
-1. The request detects the quota ceiling on **Call Count: 1** (0 wasted retries).
-2. It breaks execution immediately and outputs a styled **Rich Diagnostic Panel**:
-   ```text
-   ╭───────────────────────────── ✖ Execution Halted ─────────────────────────────╮
-   │ AI Provider Quota / Billing Cap Reached                                      │
-   │                                                                              │
-   │ • Provider: gemini                                                           │
-   │ • Model: gemini/gemini-flash-latest                                          │
-   │ • Details: litellm.RateLimitError: Resource has been exhausted (e.g. check   │
-   │ quota). Quota exceeded for quota metric 'Queries per day'                    │
-   │                                                                              │
-   │ Actionable Next Steps:                                                       │
-   │   1. Check your account billing dashboard or increase your credit limits.    │
-   │   2. Switch to an available alternative model via --model (e.g., --model     │
-   │ gemini/gemini-flash-latest).                                                 │
-   │   3. Retry once the usage window resets or contact your provider             │
-   │ administrator.                                                               │
-   ╰──────────────────────────────────────────────────────────────────────────────╯
-   Process exited cleanly with status code 1. CI/CD pipeline does not freeze.
-   ```
-3. Exits with clean code `1` (fail-closed, no hanging builds, zero stack traces).
+### Part 3: Proposal 2 — Multi-Provider Fallback (Kevin Adkins)
+```bash
+uv run python demos/circuit_breaker/demo_circuit_breaker.py --fallback
+```
+- **Observed**: Anthropic Claude encounters a credit exhaustion error. Fraim automatically falls back to Google Gemini Flash. The vulnerability scan succeeds, and results are emitted with zero disruption!
+
+### Part 4: Chain Exhaustion Guardrail (Both Proposals)
+```bash
+uv run python demos/circuit_breaker/demo_circuit_breaker.py --all-failed
+```
+- **Observed**: When every configured model in the chain fails, Fraim catches `AllProvidersFailedError` and outputs a diagnostic banner detailing each provider's error and remediation steps.
 
 ---
 
-## 4. Verifying with Automated Tests (TDD Proof)
+## 4. Summary Presentation Quick-Card
 
-To show the professor that this was developed following Test-Driven Development (TDD) principles and does not break existing features:
-
-### Run the targeted tests for this feature:
-```bash
-uv run pytest fraim/core/utils/retry/tests/test_http.py fraim/core/llms/tests/test_litellm.py fraim/cli/commands/tests/test_run.py
-```
-*(All 137 tests pass in under 8 seconds).*
-
-### Run the complete repository test suite:
-```bash
-uv run pytest
-```
-*(All 466 tests pass across the entire codebase).*
-
-### Run static type checking and linters:
-```bash
-make format-check && make lint-fix-check && make typecheck
-```
-*(Confirms 0 type issues across 131 source files and 100% compliant formatting).*
-
----
-
-## 5. Code Architecture Summary (If Asked "How does it work?")
-
-| Component | File | Responsibility |
-| :--- | :--- | :--- |
-| **Quota Classifier** | [`fraim/core/utils/retry/http.py`](file:///home/alke/Documents/repository/fraim/fraim/core/utils/retry/http.py) | Inspects exception codes/messages (`RESOURCE_EXHAUSTED`, `insufficient_quota`, `credit_balance_too_low`). Marks them as non-retriable so Tenacity aborts on attempt #1. |
-| **Circuit Breaker** | [`fraim/core/llms/litellm.py`](file:///home/alke/Documents/repository/fraim/fraim/core/llms/litellm.py) | Wraps completion calls; catches quota exhaustion and raises structured `AIUsageCapError`. Lowers default retry ceiling to 2. |
-| **Domain Exception** | [`fraim/core/llms/exceptions.py`](file:///home/alke/Documents/repository/fraim/fraim/core/llms/exceptions.py) | Encapsulates provider name, model identifier, and raw error message for downstream consumers (CLI banner or teammate's fallback router). |
-| **CLI Diagnostic UI** | [`fraim/cli/commands/run.py`](file:///home/alke/Documents/repository/fraim/fraim/cli/commands/run.py) | Intercepts `AIUsageCapError`, renders the styled Rich panel to stderr, and exits with code 1. |
-
----
-
-## 6. Summary Presentation Quick-Card
-
-| Step | Command | Focus / Key Takeaway |
-| :--- | :--- | :--- |
-| **1. The Problem** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py --legacy` | Demonstrates the terminal stall & raw traceback from Milestone 1. |
-| **2. The Solution** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py` | Shows instant circuit break, 0 retries, and formatted Rich UI. |
-| **3. TDD Proof** | `uv run pytest fraim/cli/commands/tests/test_run.py` | Shows automated test coverage verifying exit code 1 and banner. |
-| **4. Full Health Check** | `make check` | Proves no regressions in formatting, types, or tests across Fraim. |
+| Step | Command | Focus / Key Takeaway | Speaker |
+| :--- | :--- | :--- | :--- |
+| **1. The Problem** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py --legacy` | Terminal stall, wasted retries, raw Python traceback | Shared |
+| **2. Proposal 1** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py` | Quota classification, 0 retries, Rich diagnostic panel | Kevin H. |
+| **3. Proposal 2** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py --fallback` | Primary failover to secondary provider without scan crash | Kevin A. |
+| **4. Exhaustion** | `uv run python demos/circuit_breaker/demo_circuit_breaker.py --all-failed` | Fail-closed guardrail listing all attempted models | Shared |
+| **5. TDD Proof** | `uv run pytest` (469 passed) | Test-Driven Development with 100% passing tests | Shared |
