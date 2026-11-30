@@ -47,7 +47,7 @@ Run this quick checklist before your presentation to ensure your local environme
 
 ---
 
-## 2. Presentation Flow & Script (What to tell the Professor)
+## 2. Presentation Flow & Script
 
 > *"In our Milestone 1 baseline evaluation with Fraim, we observed two critical failure modes when auditing application diffs and IaC manifests with commercial LLMs:*
 > 
