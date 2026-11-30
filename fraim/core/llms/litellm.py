@@ -5,7 +5,7 @@
 
 import asyncio
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Protocol, Self, cast
 
 import litellm
@@ -56,6 +56,8 @@ def _configure_litellm() -> None:
 
 
 _configure_litellm()
+
+logger = logging.getLogger(__name__)
 
 
 class Config(Protocol):
@@ -216,7 +218,7 @@ class LiteLLM(BaseLLM):
             if model not in tried and last_error is not None:
                 attempts.append(ProviderAttempt(model=model, error=last_error))
         raise AllProvidersFailedError(attempts) from (attempts[-1].error if attempts else None)
-        
+
     async def _run_once(
         self, history: History, messages: list[Message], use_tools: bool
     ) -> tuple[ModelResponse, list[Message], bool]:
@@ -225,36 +227,11 @@ class LiteLLM(BaseLLM):
         Returns:
             Tuple of (response, updated_messages, tools_executed)
         """
-        completion_params = self._prepare_completion_params(messages=messages, use_tools=use_tools)
-
-        logging.getLogger().debug(f"LLM request: {completion_params}")
-
-        completion = self.cache(
-            with_retry(
-                acompletion_text,
-                max_retries=self.max_retries,
-                base_delay=self.base_delay,
-                max_delay=self.max_delay,
-                retry_predicate=should_retry_acompletion,
-            )
-        )
-
         thought_record = EventRecord(description="Thinking...")
         history.append_record(thought_record)
-        try:
-            response = await completion(**completion_params)
-        except Exception as exc:
-            if is_quota_cap_error(exc):
-                provider = getattr(exc, "llm_provider", "") or (self.model.split("/")[0] if "/" in self.model else "")
-                model_name = self.model or getattr(exc, "model", "")
-                err_msg = getattr(exc, "message", "") or str(exc)
-                raise AIUsageCapError(
-                    message=err_msg,
-                    provider=provider,
-                    model=model_name,
-                    details=str(exc),
-                ) from exc
-            raise
+
+        response = await self._complete_with_fallback(history, messages, use_tools)
+
         thought_record.description = f"Thought for {thought_record.elapsed_seconds():.0f} seconds."
 
         # Calculate and track cost for this completion
@@ -318,13 +295,33 @@ class LiteLLM(BaseLLM):
         # Still no final answer, so give up with an error.
         raise Exception(f"LLM failed to return a final answer after {EXTRA_ITERATIONS} extra attempts")
 
-    def _prepare_completion_params(self, messages: list[Message], use_tools: bool) -> dict[str, Any]:
-        """Prepare parameters for litellm.acompletion call."""
+    def _prepare_completion_params(
+        self, messages: list[Message], use_tools: bool, model: str | None = None
+    ) -> dict[str, Any]:
+        """Prepare parameters for litellm.acompletion call.
+
+        Args:
+            messages: The conversation so far
+            use_tools: Whether to offer tools on this request
+            model: Model to call. Defaults to the primary model; pass a fallback model to build its request.
+        """
+        model = model or self.model
 
         # Convert Pydantic Message objects to dictionaries for LiteLLM compatibility
         messages_dict = [message.model_dump() for message in messages]
 
-        params = {"model": self.model, "messages": messages_dict, **self.additional_model_params}
+        if model != self.model:
+            # Thinking blocks carry provider-specific signatures and are only valid for the model that produced
+            # them, so don't replay them to a fallback model.
+            for message_dict in messages_dict:
+                message_dict.pop("thinking_blocks", None)
+
+        params = {
+            "model": model,
+            "messages": messages_dict,
+            **self.additional_model_params,
+            **self.fallback_model_params.get(model, {}),
+        }
 
         if use_tools:
             params["tools"] = self.tools_schema
@@ -433,3 +430,8 @@ def should_retry_acompletion(exception: BaseException) -> bool:
         True if the completion should be retried, False otherwise
     """
     return should_retry_http_request(exception) or isinstance(exception, MalformedModelResponseError)
+
+
+def _should_fall_back(exception: BaseException) -> bool:
+    """Whether an error from one provider should make us try the next model in the fallback chain."""
+    return is_provider_failure(exception) or isinstance(exception, MalformedModelResponseError)
