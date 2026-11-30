@@ -201,3 +201,21 @@ fraim/reporting/test/outputs/*.html
 fraim/reporting/test/outputs/
 
 skills/
+
+# Presentation, Slides, and Milestone Materials
+*presentation*
+*Presentation*
+*slides*
+*Slides*
+*speaker*
+*Speaker*
+*milestone*
+*Milestone*
+presentation/
+presentations/
+slides/
+*.nav
+*.snm
+*.synctex.gz
+*.fdb_latexmk
+*.fls

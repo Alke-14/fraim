@@ -768,3 +768,56 @@ class TestLiteLLMRetry:
             assert exc_info.value.provider == "anthropic"
             assert exc_info.value.model == "anthropic/claude-sonnet-4-0"
             assert "credit balance is too low" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_fallback_to_secondary_model_on_failure(self) -> None:
+        """Test that LiteLLM falls back to the next model when the primary model fails."""
+        from litellm.exceptions import RateLimitError
+
+        llm = LiteLLM(
+            model="anthropic/claude-sonnet-4-0",
+            fallback_models=["gemini/gemini-flash-latest"],
+            max_retries=1,
+        )
+        messages: list[Message] = [UserMessage(content="Hello")]
+
+        primary_error = RateLimitError(
+            message="Your credit balance is too low",
+            llm_provider="anthropic",
+            model="claude-sonnet-4-0",
+        )
+        mock_response = create_mock_response("Success from fallback")
+
+        with patch("litellm.acompletion", side_effect=[primary_error, mock_response]) as mock_completion:
+            history = History()
+            result = await llm.run(history, messages)
+
+            assert result == mock_response
+            assert mock_completion.call_count == 2
+            # Check history logged the fallback
+            descriptions = [r.description for r in history.records]
+            assert any("unavailable, trying" in d for d in descriptions)
+
+    @pytest.mark.asyncio
+    async def test_all_providers_fail_raises_all_providers_failed_error(self) -> None:
+        """Test that AllProvidersFailedError is raised when all models in the chain fail."""
+        from litellm.exceptions import RateLimitError
+
+        from fraim.core.llms.fallback import AllProvidersFailedError
+
+        llm = LiteLLM(
+            model="anthropic/claude-sonnet-4-0",
+            fallback_models=["gemini/gemini-flash-latest"],
+            max_retries=0,
+        )
+        messages: list[Message] = [UserMessage(content="Hello")]
+
+        error1 = RateLimitError("Your credit balance is too low", "anthropic", "claude-sonnet-4-0")
+        error2 = RateLimitError("Resource has been exhausted", "gemini", "gemini-flash-latest")
+
+        with patch("litellm.acompletion", side_effect=[error1, error2]) as mock_completion:
+            with pytest.raises(AllProvidersFailedError) as exc_info:
+                await llm.run(History(), messages)
+
+            assert mock_completion.call_count == 2
+            assert len(exc_info.value.attempts) == 2
