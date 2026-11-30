@@ -16,6 +16,7 @@ import click
 import typer
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from typer.core import TyperCommand, TyperGroup
 
@@ -23,6 +24,7 @@ from fraim.cli.adapters import TyperOptionsAdapter
 from fraim.cli.utils.display import buffered_stdout
 from fraim.core.display import HistoryView
 from fraim.core.llms.exceptions import AIUsageCapError
+from fraim.core.llms.fallback import AllProvidersFailedError
 from fraim.core.workflows.discovery import discover_workflows
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,23 @@ def _display_quota_cap_error(err: AIUsageCapError) -> None:
         f"  1. Check your account billing dashboard or increase your credit limits.\n"
         f"  2. Switch to an available alternative model via [bold]--model[/bold] (e.g., [green]--model gemini/gemini-flash-latest[/green]).\n"
         f"  3. Retry once the usage window resets or contact your provider administrator.\n"
+    )
+    err_console.print(Panel(body, title="[bold red]✖ Execution Halted[/bold red]", border_style="red", expand=False))
+
+
+def _display_all_providers_failed(err: AllProvidersFailedError) -> None:
+    """Display a diagnostic banner listing every provider that was tried and why it failed."""
+    err_console = Console(stderr=True)
+    attempts = (
+        "\n".join(f"  • {escape(attempt.summary())}" for attempt in err.attempts) or "  • (no providers were available)"
+    )
+    body = (
+        f"[bold red]All LLM Providers Failed[/bold red]\n\n"
+        f"Every model in the fallback chain failed:\n{attempts}\n\n"
+        f"[bold yellow]Actionable Next Steps:[/bold yellow]\n"
+        f"  1. Check provider status pages, API keys and billing for the models above.\n"
+        f"  2. Add another provider with [bold]--fallback-model[/bold] (e.g., [green]--fallback-model gemini/gemini-flash-latest[/green]).\n"
+        f"  3. Retry once the outage or rate limit clears.\n"
     )
     err_console.print(Panel(body, title="[bold red]✖ Execution Halted[/bold red]", border_style="red", expand=False))
 
@@ -172,6 +191,10 @@ def _create_workflow_command(workflow_name: str, workflow_class: Any) -> TyperCo
             except AIUsageCapError as e:
                 logger.error(f"Workflow halted: {e!s}")
                 _display_quota_cap_error(e)
+                raise typer.Exit(code=1) from e
+            except AllProvidersFailedError as e:
+                logger.error(f"Workflow halted: {e!s}")
+                _display_all_providers_failed(e)
                 raise typer.Exit(code=1) from e
             except Exception as e:
                 logger.error(f"Workflow error: {e!s}")
